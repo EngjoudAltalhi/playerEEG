@@ -1,0 +1,4 @@
+Traceback (most recent call last):
+  File "C:\Users\lama\Downloads\PlayerEEG\src\hardware\imu_head_visualizer.py", line 47, in <module>
+    import pyqtgraph as pg
+ModuleNotFoundError: No module named 'pyqtgraph'

@@ -1,16 +1,37 @@
 from __future__ import annotations
 
+import base64
 import json
+import shlex
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import altair as alt
 import pandas as pd
 import streamlit as st
 
-from player_analysis import analyze_player, get_available_players, load_focus_artifact, load_focus_dataframe
+from src.dashboard.calibration_ui import render_calibration_page
+from src.analysis.player_analysis import analyze_player, get_available_players, load_focus_artifact, load_focus_dataframe
+from src.dashboard.realtime_focus_ui import render_imu_panel, render_realtime_focus_page
 
 
 RESULTS_JSON_PATH = Path("model_output_comparison/model_comparison.json")
+HERO_IMAGE_CANDIDATES = (
+    Path("assets/brain_controller_transparent.png"),
+    Path(
+        "/Users/itzsl/.cursor/projects/Users-itzsl-Desktop-PlayerEEG/assets/"
+        "brain_controller_transparent-2d96491e-153f-4a5e-a0f3-232f1136ae5b.png"
+    ),
+)
+IMU_VISUALIZER_SCRIPT = Path(__file__).resolve().parent / "src" / "hardware" / "imu_head_visualizer.py"
+IMU_PROCESS_STATE_KEY = "imu_visualizer_process"
+_PROJECT_ROOT = Path(__file__).resolve().parent
+IMU_STDOUT_LOG = _PROJECT_ROOT / "training_recordings" / "imu_visualizer_stdout.log"
+IMU_STDERR_LOG = _PROJECT_ROOT / "training_recordings" / "imu_visualizer_stderr.log"
+IMU_DEFAULT_SERIAL_PORT = "/dev/cu.usbmodemFX2348N1"
+IMU_STARTUP_PROBE_SECONDS = 1.5
 
 
 st.set_page_config(
@@ -104,30 +125,51 @@ def inject_styles() -> None:
         .dashboard-hero {
             position: relative;
             overflow: hidden;
-            padding: 2.15rem 2.3rem 2rem 2.3rem;
+            padding: 1.5rem;
             border-radius: var(--radius-xl);
             background:
-                linear-gradient(135deg, rgba(18, 35, 64, 0.94), rgba(10, 19, 34, 0.92)),
-                linear-gradient(135deg, rgba(90,178,255,0.18), rgba(124,156,255,0.08));
-            border: 1px solid var(--border-strong);
-            box-shadow: 0 14px 30px rgba(0, 0, 0, 0.16);
+                radial-gradient(circle at 20% 20%, rgba(56, 189, 248, 0.12), transparent 22%),
+                radial-gradient(circle at 80% 16%, rgba(168, 85, 247, 0.14), transparent 20%),
+                linear-gradient(135deg, #0f172a 0%, #020617 100%);
+            border: 1px solid rgba(148, 163, 184, 0.16);
+            box-shadow:
+                inset 0 1px 0 rgba(255,255,255,0.05),
+                0 24px 56px rgba(2, 6, 23, 0.48);
         }
-        .hero-center {
-            display: flex;
-            flex-direction: column;
+        .dashboard-hero::before {
+            content: "";
+            position: absolute;
+            inset: 0;
+            background: linear-gradient(135deg, rgba(255,255,255,0.05), rgba(255,255,255,0.01));
+            pointer-events: none;
+        }
+        .hero-grid {
+            position: relative;
+            z-index: 1;
+            display: grid;
+            grid-template-columns: minmax(0, 1fr);
+            gap: 1.75rem;
             align-items: center;
-            text-align: center;
         }
         .dashboard-hero::after {
             content: "";
             position: absolute;
-            top: -80px;
-            right: -40px;
-            width: 240px;
-            height: 240px;
+            left: 50%;
+            bottom: -120px;
+            transform: translateX(-50%);
+            width: 360px;
+            height: 220px;
             border-radius: 999px;
-            background: radial-gradient(circle, rgba(90,178,255,0.20), transparent 68%);
+            background: radial-gradient(circle, rgba(59,130,246,0.18), transparent 68%);
             pointer-events: none;
+            filter: blur(10px);
+        }
+        .hero-copy {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            text-align: center;
+            animation: heroFadeScale 0.85s ease-out both;
         }
         .hero-eyebrow {
             display: inline-flex;
@@ -144,34 +186,77 @@ def inject_styles() -> None:
             border-radius: 999px;
             margin-bottom: 0.95rem;
             width: fit-content;
+            backdrop-filter: blur(14px);
         }
         .hero-title {
-            font-size: 2.55rem;
+            font-size: clamp(2rem, 5vw, 3.3rem);
             line-height: 1.1;
             font-weight: 800;
             color: var(--text-main);
             margin-bottom: 0.75rem;
             letter-spacing: -0.03em;
-            max-width: 900px;
+            max-width: 840px;
         }
         .hero-main-subtitle {
-            font-size: 1rem;
-            line-height: 1.55;
-            color: #d4e4f7;
-            margin-bottom: 1rem;
-            max-width: 720px;
-        }
-        .hero-subtitle {
-            font-size: 0.96rem;
+            font-size: clamp(1rem, 2vw, 1.1rem);
             line-height: 1.65;
-            color: #d8e5f5;
-            max-width: 760px;
+            color: #d4e4f7;
+            margin-bottom: 1.2rem;
+            max-width: 700px;
+        }
+        .hero-visual-wrap {
+            position: relative;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            min-height: 260px;
+            animation: heroFadeScale 1s ease-out both;
+        }
+        .hero-glow {
+            position: absolute;
+            width: min(66vw, 420px);
+            height: min(66vw, 420px);
+            border-radius: 999px;
+            background:
+                radial-gradient(circle, rgba(59, 130, 246, 0.28) 0%, rgba(59, 130, 246, 0.08) 38%, transparent 68%),
+                radial-gradient(circle at 70% 35%, rgba(168, 85, 247, 0.30) 0%, rgba(168, 85, 247, 0.08) 36%, transparent 70%);
+            filter: blur(18px);
+            opacity: 0.95;
+            pointer-events: none;
+        }
+        .hero-visual-card {
+            position: relative;
+            z-index: 1;
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            width: min(100%, 520px);
+            min-height: 250px;
+            padding: 1.2rem;
+            border-radius: 28px;
+            background: linear-gradient(180deg, rgba(15, 23, 42, 0.44), rgba(15, 23, 42, 0.18));
+            border: 1px solid rgba(148, 163, 184, 0.14);
+            box-shadow:
+                inset 0 1px 0 rgba(255,255,255,0.06),
+                0 18px 40px rgba(2, 6, 23, 0.45);
+            backdrop-filter: blur(14px);
+        }
+        .hero-visual-image {
+            display: block;
+            width: min(100%, 420px);
+            max-width: 100%;
+            height: auto;
+            object-fit: contain;
+            filter:
+                drop-shadow(0 0 18px rgba(56, 189, 248, 0.22))
+                drop-shadow(0 0 34px rgba(168, 85, 247, 0.18))
+                drop-shadow(0 20px 30px rgba(15, 23, 42, 0.35));
         }
         .hero-chip-row {
             display: flex;
             flex-wrap: wrap;
             gap: 0.6rem;
-            margin-top: 1.15rem;
+            margin-top: 0.35rem;
             justify-content: center;
         }
         .hero-chip {
@@ -180,10 +265,11 @@ def inject_styles() -> None:
             gap: 0.45rem;
             padding: 0.56rem 0.8rem;
             border-radius: 14px;
-            background: rgba(255,255,255,0.04);
-            border: 1px solid rgba(148,163,184,0.14);
+            background: rgba(255,255,255,0.05);
+            border: 1px solid rgba(148,163,184,0.15);
             color: var(--text-soft);
             font-size: 0.86rem;
+            backdrop-filter: blur(12px);
         }
         .layout-section {
             background: linear-gradient(180deg, rgba(12, 21, 39, 0.88), rgba(9, 17, 31, 0.82));
@@ -426,6 +512,44 @@ def inject_styles() -> None:
         [data-testid="stMarkdownContainer"] p {
             color: inherit;
         }
+        @keyframes heroFadeScale {
+            0% {
+                opacity: 0;
+                transform: translateY(14px) scale(0.97);
+            }
+            100% {
+                opacity: 1;
+                transform: translateY(0) scale(1);
+            }
+        }
+        @media (min-width: 1024px) {
+            .dashboard-hero {
+                padding: 2.25rem 3rem;
+            }
+        }
+        @media (max-width: 768px) {
+            .block-container {
+                padding-top: 1.2rem;
+            }
+            .dashboard-hero {
+                padding: 1.5rem;
+            }
+            .hero-grid {
+                gap: 1.35rem;
+            }
+            .hero-visual-wrap {
+                min-height: 220px;
+            }
+            .hero-visual-card {
+                width: 100%;
+                min-height: 220px;
+                padding: 1rem;
+            }
+            .hero-glow {
+                width: min(84vw, 320px);
+                height: min(84vw, 320px);
+            }
+        }
         </style>
         """,
         unsafe_allow_html=True,
@@ -504,33 +628,59 @@ def render_recommendations(recommendations: list[str]) -> None:
         )
 
 
+def _resolve_hero_image_path() -> Path | None:
+    for candidate in HERO_IMAGE_CANDIDATES:
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _get_hero_image_data_uri() -> str | None:
+    image_path = _resolve_hero_image_path()
+    if image_path is None:
+        return None
+    encoded = base64.b64encode(image_path.read_bytes()).decode("utf-8")
+    return f"data:image/png;base64,{encoded}"
+
+
 def render_overview_header(model_context: dict) -> None:
     preferred_model = (
         model_context.get("Focus", {}).get("preferred_deployment_model", "XGBoost")
         if model_context
         else "XGBoost"
     )
+    hero_image_data_uri = _get_hero_image_data_uri()
+    hero_visual = (
+        f'<img class="hero-visual-image" src="{hero_image_data_uri}" '
+        f'alt="Brain connected to a gaming controller" />'
+        if hero_image_data_uri
+        else '<div class="hero-chip">Add the transparent hero PNG to render the visual.</div>'
+    )
     st.markdown(
         f"""
         <div class="dashboard-hero">
-            <div class="hero-center">
-                <div class="hero-eyebrow">
-                    EEG Performance Intelligence
+            <div class="hero-grid">
+                <div class="hero-copy">
+                    <div class="hero-eyebrow">
+                        EEG Performance Intelligence
+                    </div>
+                    <div class="hero-title">
+                        Enhancing Esports Performance via EEG Feedback
+                    </div>
+                    <div class="hero-main-subtitle">
+                        Real-time cognitive analysis using EEG signals for competitive gaming
+                    </div>
+                    <div class="hero-chip-row">
+                        <div class="hero-chip">Saved deployment model: <strong>{preferred_model}</strong></div>
+                        <div class="hero-chip">Real EEG dataset</div>
+                        <div class="hero-chip">Coaching-oriented output</div>
+                    </div>
                 </div>
-                <div class="hero-title">
-                    Enhancing Esports Performance via EEG Feedback
-                </div>
-                <div class="hero-main-subtitle">
-                    EEG-based player focus analysis and decision support
-                </div>
-                <div class="hero-subtitle">
-                    Analyze a single player using the saved focus model, view real prediction outcomes,
-                    and translate them into practical coaching guidance for training and competitive readiness.
-                </div>
-                <div class="hero-chip-row">
-                    <div class="hero-chip">Saved deployment model: <strong>{preferred_model}</strong></div>
-                    <div class="hero-chip">Real EEG dataset</div>
-                    <div class="hero-chip">Coaching-oriented output</div>
+                <div class="hero-visual-wrap">
+                    <div class="hero-glow"></div>
+                    <div class="hero-visual-card">
+                        {hero_visual}
+                    </div>
                 </div>
             </div>
         </div>
@@ -655,7 +805,36 @@ def _build_trace_chart(prediction_trace: pd.DataFrame) -> alt.Chart:
     )
 
 
-def _render_sidebar(player_ids: list[str]) -> tuple[str, bool]:
+def _render_mode_selector() -> str:
+    with st.sidebar:
+        st.markdown(
+            """
+            <div class="sidebar-card">
+                <div class="sidebar-eyebrow">Dashboard Mode</div>
+                <div class="sidebar-copy">
+                    Choose between offline player analysis, the per-subject
+                    calibration workflow with live test, or the standalone
+                    IMU 3D head visualizer.
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+        mode = st.radio(
+            "Mode",
+            options=[
+                "Offline Analysis",
+                "Calibration & Live Test",
+                "IMU Visualizer",
+            ],
+            index=0,
+            label_visibility="collapsed",
+            key="dashboard_mode",
+        )
+    return mode
+
+
+def _render_offline_sidebar(player_ids: list[str]) -> tuple[str, bool]:
     with st.sidebar:
         st.markdown(
             """
@@ -687,10 +866,254 @@ def _render_sidebar(player_ids: list[str]) -> tuple[str, bool]:
     return selected_player, analyze_clicked
 
 
-def main() -> None:
-    inject_styles()
-    st.markdown('<div class="app-shell">', unsafe_allow_html=True)
+def _render_realtime_sidebar() -> None:
+    # UI cleanup: the previous "IMU Tools" sidebar card was removed per
+    # request. The function is kept so the existing call site in
+    # render_imu_mode() does not need to change.
+    return
 
+
+def _imu_process_is_running() -> bool:
+    process = st.session_state.get(IMU_PROCESS_STATE_KEY)
+    if process is None:
+        return False
+    return process.poll() is None
+
+
+def _imu_command_line(*, serial_port: str, demo: bool) -> list[str]:
+    """Build the exact subprocess command for the IMU visualizer.
+
+    Centralised so the UI preview and the actual ``Popen`` call cannot
+    drift apart.
+    """
+
+    cmd = [
+        sys.executable,
+        str(IMU_VISUALIZER_SCRIPT),
+        "--serial", serial_port,
+        "--fps", "60",
+        "--alpha", "0.98",
+        "--gyro-units", "auto",
+        "--invert-yaw",
+    ]
+    if demo:
+        cmd.append("--demo")
+    return cmd
+
+
+def _launch_imu_visualizer(cmd: list[str]) -> tuple[bool, str]:
+    """Start the standalone IMU visualizer as a detached subprocess.
+
+    Captures stdout/stderr to files under ``training_recordings/`` so the
+    user can see why a launch failed instead of getting a misleading
+    "running" message based only on the PID.
+
+    Returns ``(success, message)``.
+    """
+
+    if not IMU_VISUALIZER_SCRIPT.exists():
+        return False, f"Could not find {IMU_VISUALIZER_SCRIPT.name} next to the dashboard."
+
+    if _imu_process_is_running():
+        return False, "IMU visualizer is already running. Stop it before relaunching."
+
+    try:
+        IMU_STDOUT_LOG.parent.mkdir(parents=True, exist_ok=True)
+        # Use "w" (not "a") so each launch produces a clean log for that run.
+        stdout_fh = open(IMU_STDOUT_LOG, "w")
+        stderr_fh = open(IMU_STDERR_LOG, "w")
+    except Exception as exc:  # pragma: no cover - runtime path
+        return False, f"Failed to open IMU log files: {type(exc).__name__}: {exc}"
+
+    try:
+        process = subprocess.Popen(
+            cmd,
+            cwd=str(_PROJECT_ROOT),
+            stdout=stdout_fh,
+            stderr=stderr_fh,
+            stdin=subprocess.DEVNULL,
+        )
+    except Exception as exc:  # pragma: no cover - runtime path
+        try:
+            stdout_fh.close()
+            stderr_fh.close()
+        except Exception:
+            pass
+        return False, f"Failed to launch IMU visualizer: {type(exc).__name__}: {exc}"
+
+    st.session_state[IMU_PROCESS_STATE_KEY] = process
+
+    # Brief probe: if the script blew up on import / argparse / Qt init,
+    # process.poll() will be non-None within ~1.5s and we can surface the
+    # error to the user instead of saying "launched" based only on the PID.
+    time.sleep(IMU_STARTUP_PROBE_SECONDS)
+    rc = process.poll()
+    if rc is not None:
+        return False, (
+            f"IMU visualizer failed to start (exit code {rc}). "
+            f"See {IMU_STDERR_LOG} for details."
+        )
+
+    return True, f"IMU visualizer is running (PID {process.pid})."
+
+
+def _stop_imu_visualizer() -> tuple[bool, str]:
+    """Terminate the current IMU visualizer subprocess, if any.
+
+    Sends ``SIGTERM`` first and falls back to ``SIGKILL`` after a short
+    wait if the process does not exit cleanly.
+    """
+
+    process = st.session_state.get(IMU_PROCESS_STATE_KEY)
+    if process is None:
+        return False, "No IMU visualizer has been launched yet."
+    if process.poll() is not None:
+        return False, "IMU visualizer is already stopped."
+
+    pid = process.pid
+    try:
+        process.terminate()
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=2)
+    except Exception as exc:  # pragma: no cover - runtime path
+        return False, f"Failed to stop IMU visualizer: {type(exc).__name__}: {exc}"
+
+    return True, f"Stopped IMU visualizer (PID {pid})."
+
+
+def _tail_log(path: Path, n: int = 30) -> str:
+    """Return the last ``n`` lines of ``path`` (best-effort, no exceptions)."""
+
+    if not path.exists():
+        return ""
+    try:
+        with open(path, "r", errors="replace") as f:
+            lines = f.readlines()
+    except Exception:
+        return ""
+    return "".join(lines[-n:])
+
+
+def render_realtime_focus_mode() -> None:
+    """Delegate to the reusable real-time focus page.
+
+    Kept for internal fallback; not exposed in the main navigation since the
+    Calibration & Live Test mode now covers the user-facing live workflow.
+    Other code (e.g. ``streamlit_focus_app.py``) still imports
+    :func:`render_realtime_focus_page`, so we keep this thin wrapper alive.
+    """
+
+    render_realtime_focus_page(
+        imu_script_path=IMU_VISUALIZER_SCRIPT,
+        imu_state_key=IMU_PROCESS_STATE_KEY,
+    )
+
+
+def render_calibration_mode() -> None:
+    """Delegate to the reusable calibration page."""
+
+    render_calibration_page()
+
+
+def render_imu_mode() -> None:
+    _render_realtime_sidebar()
+
+    st.markdown(
+        """
+        <div class="layout-section">
+            <div class="section-title">IMU Visualizer</div>
+            <div class="section-caption">
+                Open the live 3D head orientation viewer.
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    render_top_gap(20)
+
+    st.markdown('<div class="layout-section">', unsafe_allow_html=True)
+
+    serial_port = st.text_input(
+        "Serial port",
+        value=IMU_DEFAULT_SERIAL_PORT,
+        key="imu_serial_input",
+    ).strip() or IMU_DEFAULT_SERIAL_PORT
+    demo_mode = st.checkbox(
+        "Demo mode (no hardware required)",
+        value=False,
+        key="imu_demo_mode",
+    )
+
+    cmd = _imu_command_line(serial_port=serial_port, demo=demo_mode)
+    is_running = _imu_process_is_running()
+
+    button_cols = st.columns(2)
+    launch_clicked = button_cols[0].button(
+        "Launch IMU Visualizer",
+        type="primary",
+        use_container_width=True,
+        disabled=is_running,
+        key="launch_imu_btn",
+    )
+    stop_clicked = button_cols[1].button(
+        "Stop IMU Visualizer",
+        use_container_width=True,
+        disabled=not is_running,
+        key="stop_imu_btn",
+    )
+
+    if launch_clicked:
+        success, message = _launch_imu_visualizer(cmd)
+        if success:
+            st.success(message)
+        else:
+            st.error(message)
+            stderr_tail = _tail_log(IMU_STDERR_LOG)
+            if stderr_tail.strip():
+                st.markdown("**stderr tail**")
+                st.code(stderr_tail, language="text")
+        is_running = _imu_process_is_running()
+
+    if stop_clicked:
+        ok, msg = _stop_imu_visualizer()
+        if ok:
+            st.success(msg)
+        else:
+            st.warning(msg)
+        is_running = _imu_process_is_running()
+
+    # Status block
+    process = st.session_state.get(IMU_PROCESS_STATE_KEY)
+    if is_running and process is not None:
+        st.info(f"Status: Running · PID {process.pid}")
+    elif process is not None:
+        rc = process.returncode
+        if rc == 0 or rc is None:
+            st.caption("Status: Stopped")
+        elif rc < 0:
+            st.warning(f"Status: Stopped (signal {-rc})")
+        else:
+            st.error(f"Status: Failed (exit code {rc})")
+            stderr_tail = _tail_log(IMU_STDERR_LOG)
+            if stderr_tail.strip():
+                st.markdown("**stderr tail**")
+                st.code(stderr_tail, language="text")
+    else:
+        st.caption("Status: Stopped")
+
+    with st.expander("Launch command", expanded=False):
+        st.code(" ".join(shlex.quote(c) for c in cmd), language="bash")
+        st.caption(f"stdout log: `{IMU_STDOUT_LOG}`")
+        st.caption(f"stderr log: `{IMU_STDERR_LOG}`")
+
+    st.markdown("</div>", unsafe_allow_html=True)
+
+
+def render_offline_mode() -> None:
     model_context = get_model_context()
     st.markdown('<div class="first-screen">', unsafe_allow_html=True)
     render_overview_header(model_context)
@@ -707,7 +1130,7 @@ def main() -> None:
         st.error("No players were found in the processed EEG dataset.")
         st.stop()
 
-    selected_player, analyze_clicked = _render_sidebar(player_ids)
+    selected_player, analyze_clicked = _render_offline_sidebar(player_ids)
 
     preferred_model = model_context.get("Focus", {}).get("preferred_deployment_model", "XGBoost")
 
@@ -728,7 +1151,6 @@ def main() -> None:
 
     if "analysis" not in st.session_state:
         render_empty_state()
-        st.markdown("</div>", unsafe_allow_html=True)
         st.markdown("</div>", unsafe_allow_html=True)
         return
 
@@ -861,6 +1283,21 @@ def main() -> None:
             """,
             unsafe_allow_html=True,
         )
+
+
+def main() -> None:
+    inject_styles()
+    st.markdown('<div class="app-shell">', unsafe_allow_html=True)
+
+    mode = _render_mode_selector()
+
+    if mode == "Calibration & Live Test":
+        render_calibration_mode()
+    elif mode == "IMU Visualizer":
+        render_imu_mode()
+    else:
+        render_offline_mode()
+
     st.markdown("</div>", unsafe_allow_html=True)
 
 

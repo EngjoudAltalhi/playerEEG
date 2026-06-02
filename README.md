@@ -39,20 +39,88 @@ The preferred deployment model is currently **XGBoost** for focus analysis, beca
 
 ## Repository Structure
 
+After the May 2026 Phase-1 refactor, the active live-workflow modules
+live under `src/` while the dashboard entry points and the terminal
+training/data-collection scripts stay in the project root.
+
 ```text
 PlayerEEG/
-├── app.py                           # Streamlit dashboard
-├── player_analysis.py               # Player-level inference and dashboard logic
-├── compare_models.py                # 3-model comparison pipeline (RF / SVM / XGBoost)
-├── data_loader.py                   # Shared EEG loading and preprocessing
-├── run_xgboost_only.py              # Simple local script for single-player focus testing
-├── EEG_Project_Explanation.md       # Technical explanation document
-├── archive/                         # Legacy/experimental scripts kept for reference
-├── eeg_data/                        # Processed EEG sessions and metadata
-├── model_output_comparison/         # Comparison outputs and saved model
-├── requirements.txt                 # Python dependencies
-└── README.md                        # Project overview and usage
+├── app.py                                  # Streamlit dashboard (main entry point)
+├── calibration_dashboard.py                # Backup standalone launcher (calibration)
+├── streamlit_focus_app.py                  # Backup standalone launcher (real-time focus)
+│
+├── eeg_focus_pipeline_fixed.py             # Data collection / windowing CLI (root)
+├── train_3class_subject_general.py         # Script that trained the current general model (root)
+│
+├── EEG_Project_Explanation.md
+├── README.md
+├── requirements.txt
+│
+├── src/                                    # All reusable live-workflow modules
+│   ├── __init__.py
+│   │
+│   ├── dashboard/
+│   │   ├── calibration_ui.py               # Calibration page UI (used by app.py)
+│   │   └── realtime_focus_ui.py            # Real-Time Focus + IMU panel UI
+│   │
+│   ├── calibration/
+│   │   └── calibration_utils.py            # Profile build / save / load / predict
+│   │
+│   ├── realtime/
+│   │   └── focus_realtime_predictor.py     # LiveFocusPredictor (Knight Board + XGB)
+│   │
+│   ├── hardware/
+│   │   ├── knight_board_init.py            # NeuroPawn Knight Board / BrainFlow wrapper
+│   │   └── imu_head_visualizer.py          # Standalone 3D IMU viewer (launched via subprocess)
+│   │
+│   ├── training/
+│   │   └── focus_xgboost_trainer.py        # Training CLI + shared feature constants
+│   │
+│   └── analysis/
+│       ├── player_analysis.py              # Offline player-level inference
+│       └── data_loader.py                  # Shared EEG loading / preprocessing
+│
+├── archive/                                # REFERENCE ONLY - do not import from here
+│   ├── backups/                            # Timestamped *_backup_*.py snapshots
+│   ├── old_training_scripts/               # compare_models.py, train_3class_now.py,
+│   │                                       # run_xgboost_only.py (superseded)
+│   ├── diagnose_generalization.py
+│   ├── simulate_realtime.py
+│   ├── train_models.py
+│   └── train_advanced.py
+│
+├── training_recordings/                    # Live data + models + profiles (do not edit by hand)
+│   ├── model_features.csv                  # Bandpower features per accepted window
+│   ├── focus_xgb_3class_subject_general.joblib   # Current general model
+│   ├── focus_xgb_3class_now.joblib                # Older 3-class model (kept)
+│   ├── focus_xgb_model.joblib                     # Original 2-class model (kept)
+│   ├── calibration_profiles/               # Per-subject calibration JSON
+│   │   └── backup/                         # Auto-backup of overwritten profiles
+│   ├── raw_windows/
+│   ├── filtered_windows/
+│   ├── rejected_windows.csv
+│   └── backup/
+│
+├── eeg_data/                               # Processed offline EEG sessions
+├── model_output_comparison/                # Offline-mode model artifacts + plots
+└── assets/                                 # Dashboard hero PNG
 ```
+
+### What lives where
+
+* **Project root** — only entry points: the main dashboard `app.py`,
+  the two backup launchers, and the two terminal scripts you still run
+  by hand (`eeg_focus_pipeline_fixed.py` for data collection,
+  `train_3class_subject_general.py` for training the general model).
+* **`src/`** — every reusable module imported by the live workflow.
+  Always launch the dashboard from the project root so `src/` is on
+  `sys.path[0]` and `from src.*` imports resolve cleanly.
+* **`archive/`** — reference only. After the Phase-1 refactor the
+  archived scripts (which were written against the old flat layout
+  using `from data_loader import …`, `from knight_board_init import …`,
+  etc.) may need their imports patched to point at `src.*` before they
+  will run. They are kept for historical reference / debugging, not for
+  daily use.
 
 ## Data Overview
 
@@ -144,7 +212,28 @@ Launch the dashboard with:
 streamlit run app.py
 ```
 
-### Dashboard features
+The sidebar exposes four dashboard modes:
+
+- **Offline Analysis** — the original player-level focus dashboard
+  (uses `model_output_comparison/selected_model_focus.joblib`).
+- **Real-Time Focus Analysis** — XGBoost training + live 1-minute focus
+  session on the NeuroPawn Knight Board.
+- **Calibration** *(new)* — short per-subject calibration on top of the
+  general model (focus / medium / not_focus), then a calibrated live
+  test. See **Per-subject calibration** below.
+- **IMU Visualizer** — non-blocking launcher for the standalone IMU 3D
+  head visualizer.
+
+### Important model and data paths
+
+| Purpose | Path |
+|---|---|
+| Current general model (live + calibration) | `training_recordings/focus_xgb_3class_subject_general.joblib` |
+| Training feature table | `training_recordings/model_features.csv` |
+| Per-subject calibration profiles | `training_recordings/calibration_profiles/<subject_id>_calibration.json` |
+| Offline-mode model | `model_output_comparison/selected_model_focus.joblib` |
+
+### Offline analysis features
 
 - select a real player from the dataset
 - run focus analysis using the saved model
@@ -157,6 +246,73 @@ streamlit run app.py
   - focused vs not-focused counts
   - final player status
 - receive coaching-style recommendations based on the result
+
+### Per-subject calibration
+
+The general model does not generalize perfectly to a new user. The
+**Calibration** mode in the main dashboard lets you record a short
+supervised calibration on top of the existing model:
+
+1. In the sidebar set `Subject ID` (e.g. `subject_03`), the model
+   artifact path, the serial port, and the per-label window count
+   (default `6` × `10 s`).
+2. Press **Record focus**, then **Record medium**, then
+   **Record not_focus**. Each button collects accepted windows live
+   through the existing `LiveFocusPredictor`; rejected windows are
+   listed in an expander with the rejection reason and worst channel.
+3. Press **Save Calibration Profile** to write
+   `training_recordings/calibration_profiles/<subject_id>_calibration.json`.
+   If the file already exists, tick *Allow overwrite (with backup)* —
+   the previous file is timestamped and copied to
+   `training_recordings/calibration_profiles/backup/`.
+4. Press **Run Calibrated Live Test** to compare the general model
+   prediction side-by-side with the calibrated nearest-centroid
+   prediction.
+
+> If you prefer a standalone window, the backup launcher
+> `streamlit run calibration_dashboard.py` renders the same UI.
+> The supported launcher is still `streamlit run app.py` (Calibration mode).
+
+### Real-Time Focus Analysis mode
+
+- preview `training_recordings/model_features.csv`, including the
+  quality-filter outcome and class distribution after applying the
+  configurable `raw_max_abs` threshold
+- train or retrain an XGBoost focus classifier (`focus`, `medium`,
+  `not_focus`) with one click; the artifact is saved to
+  `training_recordings/focus_xgb_model.joblib`
+- run a live 1-minute Knight Board session split into 5-second windows
+  with a progress bar, accepted / rejected counters, latest probability
+  chart, raw amplitude, and rejection reasons
+- get a final report containing the focus decision, confidence, vote
+  counts, average probabilities, valid window ratio, signal-quality
+  summary, and an interpretation that downgrades to a warning when the
+  valid window ratio falls below 60%
+- launch the IMU 3D head visualizer from within the same page
+
+CLI helpers for the same workflow:
+
+```bash
+# Train the focus XGBoost classifier (writes training_recordings/focus_xgb_model.joblib)
+python3 -m src.training.focus_xgboost_trainer --csv training_recordings/model_features.csv --threshold 60000
+
+# Run a 1-minute live session from the terminal
+python3 -m src.realtime.focus_realtime_predictor --minutes 1 --seconds 5 --channels 8 \
+    --serial-port /dev/cu.usbmodemFX2348N1
+```
+
+The two terminal scripts that stay in the project root are run as before:
+
+```bash
+# Data collection / windowing (still in root)
+python3 eeg_focus_pipeline_fixed.py …
+
+# Train the current general 3-class model (still in root)
+python3 train_3class_subject_general.py
+```
+
+> The standalone `streamlit_focus_app.py` exists only as a backup that
+> imports the same UI module. Prefer `streamlit run app.py`.
 
 ### Final status logic
 
@@ -216,6 +372,7 @@ Current dependencies:
 - `joblib`
 - `xgboost`
 - `streamlit`
+- `brainflow` *(required for the Real-Time Focus Analysis and IMU modes)*
 
 ## Recommended Usage Order
 
@@ -235,13 +392,48 @@ python3 generate_project_explanation.py
 
 ## Archived Scripts
 
-Legacy or experimental scripts are kept in `archive/` for reference and future work.
+`archive/` contains scripts that are **not** part of the supported
+workflow. They are kept for reference and historical debugging only.
+Do not import from `archive/` in the live code path.
 
-These are not part of the current main workflow, but are preserved for documentation and experimentation:
-- `archive/train_models.py`
-- `archive/train_advanced.py`
-- `archive/diagnose_generalization.py`
-- `archive/simulate_realtime.py`
+```text
+archive/
+├── backups/                            # timestamped *_backup_*.py snapshots
+│   ├── eeg_focus_pipeline_fixed_backup_*.py
+│   ├── eeg_focus_pipeline_fixed_before_quality_debug_*.py
+│   ├── focus_realtime_predictor_backup_*.py
+│   ├── focus_xgboost_trainer_backup_*.py
+│   └── realtime_focus_ui_backup_*.py
+│
+├── old_training_scripts/               # superseded experiment / training scripts
+│   ├── compare_models.py               # old 3-model Kaggle-style comparison
+│   ├── train_3class_now.py             # replaced by train_3class_subject_general.py
+│   └── run_xgboost_only.py             # old single-player XGBoost smoke test
+│
+├── train_models.py                     # legacy multi-output regressor experiments
+├── train_advanced.py                   # legacy CatBoost experiments
+├── diagnose_generalization.py          # legacy cross-subject diagnostic
+└── simulate_realtime.py                # legacy synthetic live-feed simulator
+```
+
+Most of these expect to be run from the project root with the package
+root on `PYTHONPATH`. After the Phase-1 refactor, several of them also
+need their imports patched (e.g. `from data_loader import …` →
+`from src.analysis.data_loader import …`, `from knight_board_init import
+…` → `from src.hardware.knight_board_init import …`). For example, to
+re-generate the offline-mode comparison artifacts with the archived
+`compare_models.py`, you would first patch its imports, then run:
+
+```bash
+PYTHONPATH=. python3 archive/old_training_scripts/compare_models.py
+```
+
+> **Do not use archived scripts unless you are debugging old experiments.**
+> The current daily workflow is `streamlit run app.py` plus the active
+> terminal scripts (`eeg_focus_pipeline_fixed.py`,
+> `train_3class_subject_general.py`, and the moved CLIs
+> `python3 -m src.training.focus_xgboost_trainer` /
+> `python3 -m src.realtime.focus_realtime_predictor`).
 
 ## Notes
 

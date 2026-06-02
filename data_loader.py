@@ -15,7 +15,7 @@ from pathlib import Path
 from sklearn.preprocessing import StandardScaler
 
 
-DEFAULT_DATA_DIR = Path('eeg_data')
+DEFAULT_DATA_DIR = Path(__file__).parent / 'eeg_data'
 ALL_TARGETS = ['Engagement', 'Excitement', 'Stress', 'Relaxation', 'Interest', 'Focus']
 
 

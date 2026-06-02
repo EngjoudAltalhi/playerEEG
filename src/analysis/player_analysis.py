@@ -8,7 +8,7 @@ import joblib
 import numpy as np
 import pandas as pd
 
-from data_loader import load_all_sessions
+from src.analysis.data_loader import load_all_sessions
 
 
 MODEL_ARTIFACT_PATH = Path("model_output_comparison/selected_model_focus.joblib")
